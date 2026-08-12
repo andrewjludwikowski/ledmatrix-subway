@@ -60,8 +60,7 @@ class SubwayPlugin(BasePlugin):
             config.get("view_duration", 5)
         )
 
-        # Which subway line/feed to load.
-        # F automatically uses the B/D/F/M realtime feed.
+        # F automatically selects the B/D/F/M realtime feed.
         self.feed_line = str(
             config.get("feed_line", "F")
         )
@@ -84,14 +83,14 @@ class SubwayPlugin(BasePlugin):
         # ---------------------------------------------------------------
 
         self.view = "uptown"
-
         self.last_view_switch = time.time()
 
-        self.scroll_offset = 0
-        self.scroll_speed = 1
-
-        self.scroll_pause = 20
-        self._scroll_pause_counter = 0
+        # Time-based destination scrolling.
+        self.scroll_offset = 0.0
+        self.scroll_speed = 18.0  # pixels per second
+        self.scroll_pause = 1.0   # seconds at the end before restarting
+        self._scroll_pause_until = 0.0
+        self._last_scroll_time = time.time()
 
         self.logger.info(
             "NYC Subway plugin initialized: "
@@ -109,7 +108,7 @@ class SubwayPlugin(BasePlugin):
     def update(self) -> None:
         """
         Fetch the current NYC subway realtime feed and determine the
-        next trains arriving at the configured uptown/downntown platforms.
+        next trains arriving at the configured uptown/downtown platforms.
         """
 
         now = time.time()
@@ -120,13 +119,8 @@ class SubwayPlugin(BasePlugin):
         self.last_fetch = now
 
         try:
-
-            # First request creates the feed.
-            # Future requests simply refresh it.
             if self.feed is None:
-                self.feed = NYCTFeed(
-                    self.feed_line
-                )
+                self.feed = NYCTFeed(self.feed_line)
             else:
                 self.feed.refresh()
 
@@ -135,15 +129,8 @@ class SubwayPlugin(BasePlugin):
 
             current_time = datetime.now()
 
-            # ----------------------------------------------------------
-            # PROCESS TRAINS
-            # ----------------------------------------------------------
-
             for train in self.feed.trips:
-
-                route_id = (
-                    train.route_id or self.feed_line
-                )
+                route_id = train.route_id or self.feed_line
 
                 destination = (
                     train.headsign_text
@@ -151,14 +138,7 @@ class SubwayPlugin(BasePlugin):
                     or "Unknown"
                 )
 
-                # nyct-gtfs already resolves:
-                #
-                # train.headsign_text
-                #
-                # so we no longer need trips.txt or trip-ID matching.
-
                 for stop in train.stop_time_updates:
-
                     stop_id = stop.stop_id
 
                     if stop_id not in (
@@ -172,14 +152,8 @@ class SubwayPlugin(BasePlugin):
                     if arrival is None:
                         continue
 
-                    # Handle either timezone-aware or naive datetimes.
-                    if (
-                        getattr(arrival, "tzinfo", None)
-                        is not None
-                    ):
-                        current = datetime.now(
-                            arrival.tzinfo
-                        )
+                    if getattr(arrival, "tzinfo", None) is not None:
+                        current = datetime.now(arrival.tzinfo)
                     else:
                         current = current_time
 
@@ -187,12 +161,8 @@ class SubwayPlugin(BasePlugin):
                         arrival - current
                     ).total_seconds()
 
-                    minutes = int(
-                        delta_seconds / 60
-                    )
+                    minutes = int(delta_seconds / 60)
 
-                    # Ignore trains that have already passed
-                    # or are too far away.
                     if minutes < 0 or minutes > 30:
                         continue
 
@@ -203,31 +173,16 @@ class SubwayPlugin(BasePlugin):
                     )
 
                     if stop_id == self.uptown_id:
-                        uptown.append(
-                            train_data
-                        )
-
+                        uptown.append(train_data)
                     elif stop_id == self.downtown_id:
-                        downtown.append(
-                            train_data
-                        )
+                        downtown.append(train_data)
 
-            # ----------------------------------------------------------
-            # SORT AND DEDUPLICATE
-            # ----------------------------------------------------------
-
-            self.data["uptown"] = self._clean_arrivals(
-                uptown
-            )
-
-            self.data["downtown"] = self._clean_arrivals(
-                downtown
-            )
+            self.data["uptown"] = self._clean_arrivals(uptown)
+            self.data["downtown"] = self._clean_arrivals(downtown)
 
             self.logger.debug(
                 "Subway update complete: "
-                "%d uptown trains, "
-                "%d downtown trains",
+                "%d uptown trains, %d downtown trains",
                 len(self.data["uptown"]),
                 len(self.data["downtown"]),
             )
@@ -238,10 +193,7 @@ class SubwayPlugin(BasePlugin):
                 exc,
             )
 
-    def _clean_arrivals(
-        self,
-        arrivals,
-    ):
+    def _clean_arrivals(self, arrivals):
         """
         Sort arrival records and remove obvious duplicates.
         """
@@ -255,7 +207,6 @@ class SubwayPlugin(BasePlugin):
         seen = set()
 
         for train in arrivals:
-
             minutes, destination, route_id = train
 
             key = (
@@ -299,40 +250,21 @@ class SubwayPlugin(BasePlugin):
         white = (255, 255, 255)
         black = (0, 0, 0)
 
-        line = str(
-            line
-        ).strip().upper()
+        line = str(line).strip().upper()
 
-        if line in (
-            "B",
-            "D",
-            "F",
-            "M",
-        ):
+        if line in ("B", "D", "F", "M"):
             fill = orange
             text_color = white
 
-        elif line in (
-            "A",
-            "C",
-            "E",
-        ):
+        elif line in ("A", "C", "E"):
             fill = blue
             text_color = white
 
-        elif line in (
-            "4",
-            "5",
-            "6",
-        ):
+        elif line in ("4", "5", "6"):
             fill = green
             text_color = white
 
-        elif line in (
-            "1",
-            "2",
-            "3",
-        ):
+        elif line in ("1", "2", "3"):
             fill = red
             text_color = white
 
@@ -340,26 +272,15 @@ class SubwayPlugin(BasePlugin):
             fill = purple
             text_color = white
 
-        elif line in (
-            "L",
-            "S",
-        ):
+        elif line in ("L", "S"):
             fill = gray
             text_color = white
 
-        elif line in (
-            "J",
-            "Z",
-        ):
+        elif line in ("J", "Z"):
             fill = brown
             text_color = white
 
-        elif line in (
-            "N",
-            "Q",
-            "R",
-            "W",
-        ):
+        elif line in ("N", "Q", "R", "W"):
             fill = yellow
             text_color = black
 
@@ -404,11 +325,7 @@ class SubwayPlugin(BasePlugin):
         # SWITCH DIRECTION
         # --------------------------------------------------------------
 
-        if (
-            now - self.last_view_switch
-            >= self.view_duration
-        ):
-
+        if now - self.last_view_switch >= self.view_duration:
             self.view = (
                 "downtown"
                 if self.view == "uptown"
@@ -417,8 +334,9 @@ class SubwayPlugin(BasePlugin):
 
             self.last_view_switch = now
 
-            self.scroll_offset = 0
-            self._scroll_pause_counter = 0
+            self.scroll_offset = 0.0
+            self._scroll_pause_until = 0.0
+            self._last_scroll_time = time.time()
 
             force_clear = True
 
@@ -430,7 +348,6 @@ class SubwayPlugin(BasePlugin):
             self.display_manager.clear()
 
         matrix = self.display_manager.matrix
-
         width = matrix.width
 
         # --------------------------------------------------------------
@@ -438,20 +355,11 @@ class SubwayPlugin(BasePlugin):
         # --------------------------------------------------------------
 
         if self.view == "uptown":
-
             header = "↑ Uptown"
-
-            trains = self.data[
-                "uptown"
-            ]
-
+            trains = self.data["uptown"]
         else:
-
             header = "↓ Downtown"
-
-            trains = self.data[
-                "downtown"
-            ]
+            trains = self.data["downtown"]
 
         # --------------------------------------------------------------
         # HEADER
@@ -478,9 +386,7 @@ class SubwayPlugin(BasePlugin):
         station_width = (
             self.display_manager
             .small_font
-            .getlength(
-                self.subway_station
-            )
+            .getlength(self.subway_station)
         )
 
         station_x = int(
@@ -501,13 +407,10 @@ class SubwayPlugin(BasePlugin):
 
         logo_x = 0
         destination_x = 13
-
         y = 11
-
         row_spacing = 12
 
         if not trains:
-
             self.display_manager.draw_text(
                 "No trains",
                 x=2,
@@ -527,28 +430,11 @@ class SubwayPlugin(BasePlugin):
             # ----------------------------------------------------------
 
             if minutes <= 2:
-
-                time_color = (
-                    255,
-                    0,
-                    0,
-                )
-
+                time_color = (255, 0, 0)
             elif minutes <= 5:
-
-                time_color = (
-                    255,
-                    200,
-                    0,
-                )
-
+                time_color = (255, 200, 0)
             else:
-
-                time_color = (
-                    0,
-                    255,
-                    0,
-                )
+                time_color = (0, 255, 0)
 
             # ----------------------------------------------------------
             # SUBWAY BULLET
@@ -565,21 +451,16 @@ class SubwayPlugin(BasePlugin):
             # ARRIVAL TIME
             # ----------------------------------------------------------
 
-            time_text = (
-                f"{minutes} min"
-            )
+            time_text = f"{minutes} min"
 
             time_text_width = int(
                 self.display_manager
                 .small_font
-                .getlength(
-                    time_text
-                )
+                .getlength(time_text)
             )
 
             time_x = int(
-                width
-                - time_text_width
+                width - time_text_width
             )
 
             # ----------------------------------------------------------
@@ -593,7 +474,6 @@ class SubwayPlugin(BasePlugin):
             )
 
             if available_width > 0:
-
                 destination = (
                     destination
                     or self.default_name
@@ -603,38 +483,19 @@ class SubwayPlugin(BasePlugin):
                 destination_width = int(
                     self.display_manager
                     .small_font
-                    .getlength(
-                        destination
-                    )
+                    .getlength(destination)
                 )
 
-                # ------------------------------------------------------
-                # DESTINATION FITS
-                # ------------------------------------------------------
-
-                if (
-                    destination_width
-                    <= available_width
-                ):
-
+                if destination_width <= available_width:
                     self.display_manager.draw_text(
                         destination,
                         x=destination_x,
                         y=y,
-                        color=(
-                            255,
-                            255,
-                            255,
-                        ),
+                        color=(255, 255, 255),
                         small_font=True,
                     )
 
-                # ------------------------------------------------------
-                # SCROLL LONG DESTINATION
-                # ------------------------------------------------------
-
                 else:
-
                     clip_height = 8
 
                     clip = Image.new(
@@ -643,22 +504,16 @@ class SubwayPlugin(BasePlugin):
                             available_width,
                             clip_height,
                         ),
-                        (
-                            0,
-                            0,
-                            0,
-                        ),
+                        (0, 0, 0),
                     )
 
-                    clip_draw = (
-                        ImageDraw.Draw(
-                            clip
-                        )
+                    clip_draw = ImageDraw.Draw(
+                        clip
                     )
 
                     clip_draw.text(
                         (
-                            -self.scroll_offset,
+                            -int(self.scroll_offset),
                             0,
                         ),
                         destination,
@@ -666,11 +521,7 @@ class SubwayPlugin(BasePlugin):
                             self.display_manager
                             .small_font
                         ),
-                        fill=(
-                            255,
-                            255,
-                            255,
-                        ),
+                        fill=(255, 255, 255),
                     )
 
                     self.display_manager.image.paste(
@@ -681,25 +532,30 @@ class SubwayPlugin(BasePlugin):
                         ),
                     )
 
-                    self.scroll_offset += (
-                        self.scroll_speed
+                    current_scroll_time = time.time()
+                    elapsed = (
+                        current_scroll_time
+                        - self._last_scroll_time
                     )
+                    self._last_scroll_time = current_scroll_time
+
+                    if (
+                        current_scroll_time
+                        >= self._scroll_pause_until
+                    ):
+                        self.scroll_offset += (
+                            self.scroll_speed * elapsed
+                        )
 
                     if (
                         self.scroll_offset
                         > destination_width
                     ):
-
-                        self._scroll_pause_counter += 1
-
-                        if (
-                            self._scroll_pause_counter
-                            > self.scroll_pause
-                        ):
-
-                            self.scroll_offset = 0
-
-                            self._scroll_pause_counter = 0
+                        self.scroll_offset = 0.0
+                        self._scroll_pause_until = (
+                            current_scroll_time
+                            + self.scroll_pause
+                        )
 
             # ----------------------------------------------------------
             # MINUTES
