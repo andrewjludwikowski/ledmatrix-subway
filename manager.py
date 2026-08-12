@@ -60,10 +60,31 @@ class SubwayPlugin(BasePlugin):
             config.get("view_duration", 5)
         )
 
-        # F automatically selects the B/D/F/M realtime feed.
         self.feed_line = str(
             config.get("feed_line", "F")
         )
+
+        # ---------------------------------------------------------------
+        # SCROLLING CONFIGURATION
+        # ---------------------------------------------------------------
+
+        # Lower = slower / calmer scrolling.
+        self.scroll_speed = 14.0
+
+        # How long a long destination sits fully visible before scrolling.
+        self.scroll_start_pause = 1.2
+
+        # How long the end of the destination remains visible before reset.
+        self.scroll_end_pause = 0.8
+
+        # Gap after the text before the marquee loops back around.
+        self.scroll_gap = 8
+
+        # One independent scroll state for each train row.
+        self.scroll_states = {
+            0: self._new_scroll_state(),
+            1: self._new_scroll_state(),
+        }
 
         # ---------------------------------------------------------------
         # DATA
@@ -85,13 +106,6 @@ class SubwayPlugin(BasePlugin):
         self.view = "uptown"
         self.last_view_switch = time.time()
 
-        # Time-based destination scrolling.
-        self.scroll_offset = 0.0
-        self.scroll_speed = 18.0  # pixels per second
-        self.scroll_pause = 1.0   # seconds at the end before restarting
-        self._scroll_pause_until = 0.0
-        self._last_scroll_time = time.time()
-
         self.logger.info(
             "NYC Subway plugin initialized: "
             "station=%s, uptown=%s, downtown=%s, feed=%s",
@@ -100,6 +114,104 @@ class SubwayPlugin(BasePlugin):
             self.downtown_id,
             self.feed_line,
         )
+
+    # ------------------------------------------------------------------
+    # SCROLL HELPERS
+    # ------------------------------------------------------------------
+
+    def _new_scroll_state(self):
+        now = time.time()
+        return {
+            "offset": 0.0,
+            "state": "start_pause",
+            "state_started": now,
+            "last_update": now,
+            "text": "",
+        }
+
+    def _reset_scroll_states(self):
+        self.scroll_states = {
+            0: self._new_scroll_state(),
+            1: self._new_scroll_state(),
+        }
+
+    def _update_scroll(
+        self,
+        row_index: int,
+        text: str,
+        text_width: int,
+        available_width: int,
+    ) -> int:
+        """
+        Return the current x offset for a scrolling destination.
+
+        Behavior:
+            1. Pause at the beginning.
+            2. Scroll smoothly left.
+            3. Pause at the end.
+            4. Reset and repeat.
+
+        Each train row has an independent scroll position.
+        """
+
+        state = self.scroll_states.setdefault(
+            row_index,
+            self._new_scroll_state(),
+        )
+
+        now = time.time()
+
+        # If the displayed destination changed, start its marquee fresh.
+        if state["text"] != text:
+            state["text"] = text
+            state["offset"] = 0.0
+            state["state"] = "start_pause"
+            state["state_started"] = now
+            state["last_update"] = now
+
+        elapsed = max(
+            0.0,
+            now - state["last_update"],
+        )
+        state["last_update"] = now
+
+        max_offset = max(
+            0,
+            text_width - available_width,
+        )
+
+        if state["state"] == "start_pause":
+            state["offset"] = 0.0
+
+            if (
+                now - state["state_started"]
+                >= self.scroll_start_pause
+            ):
+                state["state"] = "scrolling"
+                state["state_started"] = now
+
+        elif state["state"] == "scrolling":
+            state["offset"] += (
+                self.scroll_speed * elapsed
+            )
+
+            if state["offset"] >= max_offset:
+                state["offset"] = float(max_offset)
+                state["state"] = "end_pause"
+                state["state_started"] = now
+
+        elif state["state"] == "end_pause":
+            state["offset"] = float(max_offset)
+
+            if (
+                now - state["state_started"]
+                >= self.scroll_end_pause
+            ):
+                state["offset"] = 0.0
+                state["state"] = "start_pause"
+                state["state_started"] = now
+
+        return int(state["offset"])
 
     # ------------------------------------------------------------------
     # DATA
@@ -334,9 +446,9 @@ class SubwayPlugin(BasePlugin):
 
             self.last_view_switch = now
 
-            self.scroll_offset = 0.0
-            self._scroll_pause_until = 0.0
-            self._last_scroll_time = time.time()
+            # Start both row marquees from the beginning whenever the
+            # display changes direction.
+            self._reset_scroll_states()
 
             force_clear = True
 
@@ -419,11 +531,11 @@ class SubwayPlugin(BasePlugin):
                 small_font=True,
             )
 
-        for (
+        for row_index, (
             minutes,
             destination,
             line,
-        ) in trains:
+        ) in enumerate(trains):
 
             # ----------------------------------------------------------
             # TIME COLOR
@@ -496,6 +608,13 @@ class SubwayPlugin(BasePlugin):
                     )
 
                 else:
+                    scroll_offset = self._update_scroll(
+                        row_index=row_index,
+                        text=destination,
+                        text_width=destination_width,
+                        available_width=available_width,
+                    )
+
                     clip_height = 8
 
                     clip = Image.new(
@@ -513,7 +632,7 @@ class SubwayPlugin(BasePlugin):
 
                     clip_draw.text(
                         (
-                            -int(self.scroll_offset),
+                            -scroll_offset,
                             0,
                         ),
                         destination,
@@ -531,31 +650,6 @@ class SubwayPlugin(BasePlugin):
                             y,
                         ),
                     )
-
-                    current_scroll_time = time.time()
-                    elapsed = (
-                        current_scroll_time
-                        - self._last_scroll_time
-                    )
-                    self._last_scroll_time = current_scroll_time
-
-                    if (
-                        current_scroll_time
-                        >= self._scroll_pause_until
-                    ):
-                        self.scroll_offset += (
-                            self.scroll_speed * elapsed
-                        )
-
-                    if (
-                        self.scroll_offset
-                        > destination_width
-                    ):
-                        self.scroll_offset = 0.0
-                        self._scroll_pause_until = (
-                            current_scroll_time
-                            + self.scroll_pause
-                        )
 
             # ----------------------------------------------------------
             # MINUTES
