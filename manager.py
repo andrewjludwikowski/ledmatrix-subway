@@ -1,118 +1,20 @@
 """
 NYC Subway Plugin for LEDMatrix
 
-Displays real-time NYC subway arrival information using the
-MTA GTFS-Realtime feed.
-
-API Version: 1.0.0
+Displays real-time NYC subway arrivals using the nyct-gtfs package.
 """
 
-import csv
 import time
-from pathlib import Path
+from datetime import datetime
 from typing import Any, Dict
 
-import requests
 from PIL import Image, ImageDraw
-from google.transit import gtfs_realtime_pb2
+from nyct_gtfs import NYCTFeed
 
 from src.plugin_system.base_plugin import BasePlugin
 
 
-# ---------------------------------------------------------------------------
-# MTA DATA
-# ---------------------------------------------------------------------------
-
-# B/D/F/M GTFS-Realtime feed
-MTA_F_FEED = (
-    "https://api-endpoint.mta.info/"
-    "Dataservice/mtagtfsfeeds/nyct%2Fgtfs-bdfm"
-)
-
-# Directory containing this plugin
-PLUGIN_DIR = Path(__file__).resolve().parent
-
-# Static GTFS trips file stored inside the plugin
-GTFS_TRIPS_PATH = PLUGIN_DIR / "assets" / "trips.txt"
-
-
-def load_static_trips(path: Path) -> Dict[str, str]:
-    """
-    Load static MTA trip IDs and their corresponding headsigns.
-
-    The realtime MTA feed may use a shortened version of the static trip ID,
-    so both the full ID and shortened ID are stored.
-
-    Example static ID:
-        AFA26GEN-1037-Sunday-00_132700_F..N20R
-
-    Shortened ID:
-        132700_F..N20R
-    """
-
-    trips: Dict[str, str] = {}
-
-    if not path.exists():
-        raise FileNotFoundError(
-            f"Static GTFS trips file does not exist: {path}"
-        )
-
-    with path.open(
-        mode="r",
-        newline="",
-        encoding="utf-8-sig",
-    ) as file:
-        reader = csv.DictReader(file)
-
-        for row in reader:
-            trip_id = (row.get("trip_id") or "").strip()
-            headsign = (row.get("trip_headsign") or "").strip()
-
-            if not trip_id:
-                continue
-
-            # Store the complete static trip ID.
-            trips[trip_id] = headsign
-
-            # Also store the shortened ID used by the realtime feed.
-            parts = trip_id.split("_")
-
-            if len(parts) >= 2:
-                short_id = "_".join(parts[-2:])
-                trips[short_id] = headsign
-
-    return trips
-
-
 class SubwayPlugin(BasePlugin):
-    """
-    NYC Subway display plugin.
-
-    Configuration options:
-
-        enabled:
-            Enable or disable the plugin.
-
-        station_name:
-            Station name shown in the upper-right corner.
-
-        uptown_id:
-            GTFS stop ID for the uptown platform.
-
-        downtown_id:
-            GTFS stop ID for the downtown platform.
-
-        default_name:
-            Destination displayed when a realtime trip cannot be matched
-            to the static GTFS trips file.
-
-        update_interval:
-            Minimum number of seconds between MTA feed requests.
-
-        view_duration:
-            Number of seconds before switching between Uptown
-            and Downtown views.
-    """
 
     def __init__(
         self,
@@ -122,10 +24,6 @@ class SubwayPlugin(BasePlugin):
         cache_manager,
         plugin_manager,
     ):
-        """
-        Initialize the NYC Subway plugin.
-        """
-
         super().__init__(
             plugin_id,
             config,
@@ -162,32 +60,17 @@ class SubwayPlugin(BasePlugin):
             config.get("view_duration", 5)
         )
 
-        # ---------------------------------------------------------------
-        # STATIC GTFS DATA
-        # ---------------------------------------------------------------
-
-        try:
-            self.static_trips = load_static_trips(
-                GTFS_TRIPS_PATH
-            )
-
-            self.logger.info(
-                "Loaded %d static subway trip mappings",
-                len(self.static_trips),
-            )
-
-        except Exception as exc:
-            self.logger.error(
-                "Unable to load static GTFS trips file %s: %s",
-                GTFS_TRIPS_PATH,
-                exc,
-            )
-
-            self.static_trips = {}
+        # Which subway line/feed to load.
+        # F automatically uses the B/D/F/M realtime feed.
+        self.feed_line = str(
+            config.get("feed_line", "F")
+        )
 
         # ---------------------------------------------------------------
-        # REALTIME DATA
+        # DATA
         # ---------------------------------------------------------------
+
+        self.feed = None
 
         self.data = {
             "uptown": [],
@@ -204,7 +87,6 @@ class SubwayPlugin(BasePlugin):
 
         self.last_view_switch = time.time()
 
-        # Destination scrolling
         self.scroll_offset = 0
         self.scroll_speed = 1
 
@@ -213,208 +95,133 @@ class SubwayPlugin(BasePlugin):
 
         self.logger.info(
             "NYC Subway plugin initialized: "
-            "station=%s, uptown=%s, downtown=%s",
+            "station=%s, uptown=%s, downtown=%s, feed=%s",
             self.subway_station,
             self.uptown_id,
             self.downtown_id,
+            self.feed_line,
         )
 
     # ------------------------------------------------------------------
     # DATA
     # ------------------------------------------------------------------
 
-    def _get_trip_headsign(
-        self,
-        realtime_id: str,
-    ) -> str:
-        """
-        Find the destination/headsign for a realtime MTA trip ID.
-        """
-
-        if not realtime_id:
-            return self.default_name
-
-        # First try an exact match.
-        destination = self.static_trips.get(
-            realtime_id
-        )
-
-        if destination:
-            return destination
-
-        # Sometimes realtime IDs contain extra prefixes.
-        # Try the shortened last-two-parts form.
-        parts = realtime_id.split("_")
-
-        if len(parts) >= 2:
-            short_id = "_".join(parts[-2:])
-
-            destination = self.static_trips.get(
-                short_id
-            )
-
-            if destination:
-                return destination
-
-        return self.default_name
-
     def update(self) -> None:
         """
-        Fetch current MTA GTFS-Realtime subway arrival data.
+        Fetch the current NYC subway realtime feed and determine the
+        next trains arriving at the configured uptown/downntown platforms.
         """
 
         now = time.time()
 
-        # The plugin system also controls update timing, but keeping this
-        # local guard protects the MTA endpoint from accidental rapid calls.
         if now - self.last_fetch < self.update_interval:
             return
 
         self.last_fetch = now
 
         try:
-            response = requests.get(
-                MTA_F_FEED,
-                timeout=10,
-            )
 
-            response.raise_for_status()
-
-            feed = (
-                gtfs_realtime_pb2.FeedMessage()
-            )
-
-            feed.ParseFromString(
-                response.content
-            )
+            # First request creates the feed.
+            # Future requests simply refresh it.
+            if self.feed is None:
+                self.feed = NYCTFeed(
+                    self.feed_line
+                )
+            else:
+                self.feed.refresh()
 
             uptown = []
             downtown = []
 
-            # Feed timestamp is normally provided by MTA.
-            # Fall back to local current time if it is absent.
-            feed_timestamp = getattr(
-                feed.header,
-                "timestamp",
-                0,
-            )
-
-            current_time = (
-                float(feed_timestamp)
-                if feed_timestamp
-                else time.time()
-            )
+            current_time = datetime.now()
 
             # ----------------------------------------------------------
-            # PROCESS TRIPS
+            # PROCESS TRAINS
             # ----------------------------------------------------------
 
-            for entity in feed.entity:
-
-                if not entity.HasField(
-                    "trip_update"
-                ):
-                    continue
-
-                trip_update = (
-                    entity.trip_update
-                )
-
-                trip = trip_update.trip
-
-                realtime_id = (
-                    trip.trip_id or ""
-                )
+            for train in self.feed.trips:
 
                 route_id = (
-                    trip.route_id or "F"
+                    train.route_id or self.feed_line
                 )
 
                 destination = (
-                    self._get_trip_headsign(
-                        realtime_id
-                    )
+                    train.headsign_text
+                    or self.default_name
+                    or "Unknown"
                 )
 
-                # ------------------------------------------------------
-                # PROCESS STOPS FOR THIS TRIP
-                # ------------------------------------------------------
+                # nyct-gtfs already resolves:
+                #
+                # train.headsign_text
+                #
+                # so we no longer need trips.txt or trip-ID matching.
 
-                for stop_update in (
-                    trip_update.stop_time_update
-                ):
+                for stop in train.stop_time_updates:
 
-                    if not stop_update.HasField(
-                        "arrival"
+                    stop_id = stop.stop_id
+
+                    if stop_id not in (
+                        self.uptown_id,
+                        self.downtown_id,
                     ):
                         continue
 
-                    arrival_time = (
-                        stop_update.arrival.time
-                    )
+                    arrival = stop.arrival
 
-                    if not arrival_time:
+                    if arrival is None:
                         continue
+
+                    # Handle either timezone-aware or naive datetimes.
+                    if (
+                        getattr(arrival, "tzinfo", None)
+                        is not None
+                    ):
+                        current = datetime.now(
+                            arrival.tzinfo
+                        )
+                    else:
+                        current = current_time
 
                     delta_seconds = (
-                        arrival_time
-                        - current_time
-                    )
-
-                    delta_minutes = (
-                        delta_seconds / 60.0
-                    )
+                        arrival - current
+                    ).total_seconds()
 
                     minutes = int(
-                        delta_minutes
+                        delta_seconds / 60
                     )
 
-                    # Ignore trains that already left or
-                    # are more than 30 minutes away.
-                    if (
-                        minutes < 0
-                        or minutes > 30
-                    ):
+                    # Ignore trains that have already passed
+                    # or are too far away.
+                    if minutes < 0 or minutes > 30:
                         continue
 
-                    stop_id = (
-                        stop_update.stop_id
-                    )
-
-                    train = (
+                    train_data = (
                         minutes,
                         destination,
                         route_id,
                     )
 
-                    if (
-                        stop_id
-                        == self.uptown_id
-                    ):
-                        uptown.append(train)
+                    if stop_id == self.uptown_id:
+                        uptown.append(
+                            train_data
+                        )
 
-                    elif (
-                        stop_id
-                        == self.downtown_id
-                    ):
-                        downtown.append(train)
+                    elif stop_id == self.downtown_id:
+                        downtown.append(
+                            train_data
+                        )
 
             # ----------------------------------------------------------
-            # SORT ARRIVALS
+            # SORT AND DEDUPLICATE
             # ----------------------------------------------------------
 
-            self.data["uptown"] = (
-                sorted(
-                    uptown,
-                    key=lambda train: train[0],
-                )[:2]
+            self.data["uptown"] = self._clean_arrivals(
+                uptown
             )
 
-            self.data["downtown"] = (
-                sorted(
-                    downtown,
-                    key=lambda train: train[0],
-                )[:2]
+            self.data["downtown"] = self._clean_arrivals(
+                downtown
             )
 
             self.logger.debug(
@@ -425,20 +232,51 @@ class SubwayPlugin(BasePlugin):
                 len(self.data["downtown"]),
             )
 
-        except requests.RequestException as exc:
-            self.logger.error(
-                "MTA GTFS request failed: %s",
-                exc,
-            )
-
         except Exception as exc:
             self.logger.exception(
-                "Error processing subway data: %s",
+                "Error updating NYC Subway data: %s",
                 exc,
             )
 
+    def _clean_arrivals(
+        self,
+        arrivals,
+    ):
+        """
+        Sort arrival records and remove obvious duplicates.
+        """
+
+        arrivals = sorted(
+            arrivals,
+            key=lambda train: train[0],
+        )
+
+        cleaned = []
+        seen = set()
+
+        for train in arrivals:
+
+            minutes, destination, route_id = train
+
+            key = (
+                minutes,
+                destination,
+                route_id,
+            )
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+            cleaned.append(train)
+
+            if len(cleaned) >= 2:
+                break
+
+        return cleaned
+
     # ------------------------------------------------------------------
-    # DRAW SUBWAY BULLET
+    # SUBWAY BULLET
     # ------------------------------------------------------------------
 
     def _draw_logo(
@@ -448,9 +286,6 @@ class SubwayPlugin(BasePlugin):
         y: int,
         size: int = 12,
     ) -> None:
-        """
-        Draw an NYC subway route bullet.
-        """
 
         orange = (255, 99, 25)
         blue = (0, 57, 166)
@@ -460,12 +295,13 @@ class SubwayPlugin(BasePlugin):
         gray = (128, 129, 131)
         brown = (153, 102, 51)
         yellow = (252, 204, 10)
+
         white = (255, 255, 255)
         black = (0, 0, 0)
 
-        line = (
-            str(line).strip().upper()
-        )
+        line = str(
+            line
+        ).strip().upper()
 
         if line in (
             "B",
@@ -545,7 +381,6 @@ class SubwayPlugin(BasePlugin):
             fill=fill,
         )
 
-        # Hand-tuned placement for the tiny LED display.
         self.display_manager.draw_text(
             line,
             x=x + 2,
@@ -562,61 +397,61 @@ class SubwayPlugin(BasePlugin):
         self,
         force_clear: bool = False,
     ) -> None:
-        """
-        Draw subway arrival information on the LED matrix.
-        """
 
         now = time.time()
 
         # --------------------------------------------------------------
-        # SWITCH UPTOWN / DOWNTOWN VIEW
+        # SWITCH DIRECTION
         # --------------------------------------------------------------
 
         if (
             now - self.last_view_switch
             >= self.view_duration
         ):
-            if self.view == "uptown":
-                self.view = "downtown"
-            else:
-                self.view = "uptown"
+
+            self.view = (
+                "downtown"
+                if self.view == "uptown"
+                else "uptown"
+            )
 
             self.last_view_switch = now
 
             self.scroll_offset = 0
-
             self._scroll_pause_counter = 0
 
             force_clear = True
 
         # --------------------------------------------------------------
-        # CLEAR DISPLAY
+        # CLEAR
         # --------------------------------------------------------------
 
         if force_clear:
             self.display_manager.clear()
 
-        matrix = (
-            self.display_manager.matrix
-        )
+        matrix = self.display_manager.matrix
 
         width = matrix.width
 
         # --------------------------------------------------------------
-        # DETERMINE CURRENT DIRECTION
+        # CURRENT DIRECTION
         # --------------------------------------------------------------
 
-        is_uptown = (
-            self.view == "uptown"
-        )
+        if self.view == "uptown":
 
-        if is_uptown:
             header = "↑ Uptown"
-            trains = self.data["uptown"]
+
+            trains = self.data[
+                "uptown"
+            ]
 
         else:
+
             header = "↓ Downtown"
-            trains = self.data["downtown"]
+
+            trains = self.data[
+                "downtown"
+            ]
 
         # --------------------------------------------------------------
         # HEADER
@@ -641,7 +476,9 @@ class SubwayPlugin(BasePlugin):
         # --------------------------------------------------------------
 
         station_width = (
-            self.display_manager.small_font.getlength(
+            self.display_manager
+            .small_font
+            .getlength(
                 self.subway_station
             )
         )
@@ -663,7 +500,6 @@ class SubwayPlugin(BasePlugin):
         # --------------------------------------------------------------
 
         logo_x = 0
-
         destination_x = 13
 
         y = 11
@@ -671,6 +507,7 @@ class SubwayPlugin(BasePlugin):
         row_spacing = 12
 
         if not trains:
+
             self.display_manager.draw_text(
                 "No trains",
                 x=2,
@@ -686,10 +523,11 @@ class SubwayPlugin(BasePlugin):
         ) in trains:
 
             # ----------------------------------------------------------
-            # ARRIVAL TIME COLOR
+            # TIME COLOR
             # ----------------------------------------------------------
 
             if minutes <= 2:
+
                 time_color = (
                     255,
                     0,
@@ -697,6 +535,7 @@ class SubwayPlugin(BasePlugin):
                 )
 
             elif minutes <= 5:
+
                 time_color = (
                     255,
                     200,
@@ -704,6 +543,7 @@ class SubwayPlugin(BasePlugin):
                 )
 
             else:
+
                 time_color = (
                     0,
                     255,
@@ -730,17 +570,20 @@ class SubwayPlugin(BasePlugin):
             )
 
             time_text_width = int(
-                self.display_manager.small_font.getlength(
+                self.display_manager
+                .small_font
+                .getlength(
                     time_text
                 )
             )
 
             time_x = int(
-                width - time_text_width
+                width
+                - time_text_width
             )
 
             # ----------------------------------------------------------
-            # DESTINATION SPACE
+            # DESTINATION
             # ----------------------------------------------------------
 
             available_width = int(
@@ -758,7 +601,9 @@ class SubwayPlugin(BasePlugin):
                 )
 
                 destination_width = int(
-                    self.display_manager.small_font.getlength(
+                    self.display_manager
+                    .small_font
+                    .getlength(
                         destination
                     )
                 )
@@ -771,6 +616,7 @@ class SubwayPlugin(BasePlugin):
                     destination_width
                     <= available_width
                 ):
+
                     self.display_manager.draw_text(
                         destination,
                         x=destination_x,
@@ -788,6 +634,7 @@ class SubwayPlugin(BasePlugin):
                 # ------------------------------------------------------
 
                 else:
+
                     clip_height = 8
 
                     clip = Image.new(
@@ -804,7 +651,9 @@ class SubwayPlugin(BasePlugin):
                     )
 
                     clip_draw = (
-                        ImageDraw.Draw(clip)
+                        ImageDraw.Draw(
+                            clip
+                        )
                     )
 
                     clip_draw.text(
@@ -814,7 +663,8 @@ class SubwayPlugin(BasePlugin):
                         ),
                         destination,
                         font=(
-                            self.display_manager.small_font
+                            self.display_manager
+                            .small_font
                         ),
                         fill=(
                             255,
@@ -839,18 +689,20 @@ class SubwayPlugin(BasePlugin):
                         self.scroll_offset
                         > destination_width
                     ):
+
                         self._scroll_pause_counter += 1
 
                         if (
                             self._scroll_pause_counter
                             > self.scroll_pause
                         ):
+
                             self.scroll_offset = 0
 
                             self._scroll_pause_counter = 0
 
             # ----------------------------------------------------------
-            # DRAW MINUTES AT RIGHT EDGE
+            # MINUTES
             # ----------------------------------------------------------
 
             self.display_manager.draw_text(
@@ -864,7 +716,7 @@ class SubwayPlugin(BasePlugin):
             y += row_spacing
 
         # --------------------------------------------------------------
-        # SEND FRAME TO MATRIX
+        # PUSH FRAME TO MATRIX
         # --------------------------------------------------------------
 
         self.display_manager.update_display()

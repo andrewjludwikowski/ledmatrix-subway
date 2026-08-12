@@ -30,7 +30,12 @@
     "default_name": {
       "type": "string",
       "default": "",
-      "description": "Fallback destination name if a trip headsign cannot be matched."
+      "description": "Fallback destination name if a train headsign is unavailable."
+    },
+    "feed_line": {
+      "type": "string",
+      "default": "F",
+      "description": "Subway line used to select the MTA realtime feed."
     },
     "update_interval": {
       "type": "number",
@@ -49,7 +54,8 @@
     "enabled",
     "station_name",
     "uptown_id",
-    "downtown_id"
+    "downtown_id",
+    "feed_line"
   ],
   "additionalProperties": false
 }
