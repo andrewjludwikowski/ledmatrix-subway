@@ -1,0 +1,22 @@
+{
+  "id": "subway",
+  "name": "NYC Subway",
+  "version": "1.0.0",
+  "author": "Andrew Ludwikowski",
+  "description": "Displays real-time NYC subway arrivals using MTA GTFS-Realtime data.",
+  "entry_point": "manager.py",
+  "class_name": "SubwayPlugin",
+  "category": "transit",
+  "tags": [
+    "subway",
+    "mta",
+    "nyc",
+    "transit"
+  ],
+  "display_modes": [
+    "subway"
+  ],
+  "update_interval": 10,
+  "default_duration": 15,
+  "config_schema": "config_schema.json"
+}

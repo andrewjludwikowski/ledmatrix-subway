@@ -1,0 +1,55 @@
+{
+  "type": "object",
+  "properties": {
+    "enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Enable or disable the NYC Subway plugin."
+    },
+    "display_duration": {
+      "type": "number",
+      "default": 15,
+      "minimum": 1,
+      "description": "Number of seconds the subway display stays in the rotation."
+    },
+    "station_name": {
+      "type": "string",
+      "default": "2 Av",
+      "description": "Station name shown on the LED display."
+    },
+    "uptown_id": {
+      "type": "string",
+      "default": "F14N",
+      "description": "MTA GTFS stop ID for the uptown platform."
+    },
+    "downtown_id": {
+      "type": "string",
+      "default": "F14S",
+      "description": "MTA GTFS stop ID for the downtown platform."
+    },
+    "default_name": {
+      "type": "string",
+      "default": "",
+      "description": "Fallback destination name if a trip headsign cannot be matched."
+    },
+    "update_interval": {
+      "type": "number",
+      "default": 10,
+      "minimum": 5,
+      "description": "Minimum number of seconds between MTA realtime feed requests."
+    },
+    "view_duration": {
+      "type": "number",
+      "default": 5,
+      "minimum": 1,
+      "description": "Number of seconds before switching between Uptown and Downtown views."
+    }
+  },
+  "required": [
+    "enabled",
+    "station_name",
+    "uptown_id",
+    "downtown_id"
+  ],
+  "additionalProperties": false
+}
