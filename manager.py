@@ -2,6 +2,9 @@
 NYC Subway Plugin for LEDMatrix
 
 Displays real-time NYC subway arrivals using the nyct-gtfs package.
+
+Scrolling uses LEDMatrix's native ScrollHelper, matching the high-FPS
+scrolling architecture used by the official Stock & Crypto Ticker plugin.
 """
 
 import time
@@ -11,6 +14,7 @@ from typing import Any, Dict
 from PIL import Image, ImageDraw
 from nyct_gtfs import NYCTFeed
 
+from src.common import ScrollHelper
 from src.plugin_system.base_plugin import BasePlugin
 
 
@@ -32,6 +36,10 @@ class SubwayPlugin(BasePlugin):
             plugin_manager,
         )
 
+        # ---------------------------------------------------------------
+        # CONFIGURATION
+        # ---------------------------------------------------------------
+
         self.subway_station = str(config.get("station_name", "2 Av"))
         self.uptown_id = str(config.get("uptown_id", "F14N"))
         self.downtown_id = str(config.get("downtown_id", "F14S"))
@@ -40,15 +48,20 @@ class SubwayPlugin(BasePlugin):
         self.view_duration = float(config.get("view_duration", 5))
         self.feed_line = str(config.get("feed_line", "F"))
 
-        # Natural scrolling settings
-        self.scroll_speed = 14.0
-        self.scroll_start_pause = 1.2
-        self.scroll_end_pause = 0.8
+        # Match the stock ticker's scrolling model:
+        # 1 pixel every 0.02 sec = 50 pixels/sec.
+        self.scroll_speed = float(config.get("scroll_speed", 1.0))
+        self.scroll_delay = float(config.get("scroll_delay", 0.02))
+        self.target_fps = float(config.get("target_fps", 100))
+        self.scroll_gap = int(config.get("scroll_gap", 8))
 
-        self.scroll_states = {
-            0: self._new_scroll_state(),
-            1: self._new_scroll_state(),
-        }
+        # This flag is important. LEDMatrix's display controller looks for it
+        # and enables its high-FPS display loop while this plugin is active.
+        self.enable_scrolling = True
+
+        # ---------------------------------------------------------------
+        # DATA
+        # ---------------------------------------------------------------
 
         self.feed = None
 
@@ -59,8 +72,19 @@ class SubwayPlugin(BasePlugin):
 
         self.last_fetch = 0.0
 
+        # ---------------------------------------------------------------
+        # DISPLAY STATE
+        # ---------------------------------------------------------------
+
         self.view = "uptown"
         self.last_view_switch = time.time()
+
+        # Each train row gets its own ScrollHelper because the destination
+        # strings can have different lengths.
+        self.row_scroll_states = {
+            0: None,
+            1: None,
+        }
 
         self.logger.info(
             "NYC Subway plugin initialized: "
@@ -71,103 +95,135 @@ class SubwayPlugin(BasePlugin):
             self.feed_line,
         )
 
-    # ---------------------------------------------------------------
+    # ------------------------------------------------------------------
     # SCROLLING
-    # ---------------------------------------------------------------
+    # ------------------------------------------------------------------
 
-    def _new_scroll_state(self):
-        now = time.time()
-
-        return {
-            "offset": 0.0,
-            "state": "start_pause",
-            "state_started": now,
-            "last_update": now,
-            "text": "",
+    def _reset_scroll_helpers(self) -> None:
+        """Discard row scroll state so each direction starts cleanly."""
+        self.row_scroll_states = {
+            0: None,
+            1: None,
         }
 
-    def _reset_scroll_states(self):
-        self.scroll_states = {
-            0: self._new_scroll_state(),
-            1: self._new_scroll_state(),
-        }
-
-    def _update_scroll(
+    def _create_row_scroll_helper(
         self,
         row_index: int,
-        text: str,
-        text_width: int,
+        destination: str,
+        destination_width: int,
         available_width: int,
-    ) -> int:
+        clip_height: int,
+    ) -> ScrollHelper:
+        """
+        Build a native LEDMatrix ScrollHelper for one destination row.
+        """
 
-        state = self.scroll_states.setdefault(
-            row_index,
-            self._new_scroll_state(),
+        # A small blank gap makes the wrap-around easier to read.
+        scrolling_width = max(
+            destination_width + self.scroll_gap,
+            available_width + 1,
         )
 
-        now = time.time()
-
-        # Restart scrolling if destination changed
-        if state["text"] != text:
-            state["text"] = text
-            state["offset"] = 0.0
-            state["state"] = "start_pause"
-            state["state_started"] = now
-            state["last_update"] = now
-
-        elapsed = max(
-            0.0,
-            now - state["last_update"],
+        scrolling_image = Image.new(
+            "RGB",
+            (scrolling_width, clip_height),
+            (0, 0, 0),
         )
 
-        state["last_update"] = now
+        draw = ImageDraw.Draw(scrolling_image)
 
-        max_offset = max(
-            0,
-            text_width - available_width,
+        # Match the crisp LED-matrix text rendering used by official plugins.
+        draw.fontmode = "1"
+
+        draw.text(
+            (0, 0),
+            destination,
+            font=self.display_manager.small_font,
+            fill=(255, 255, 255),
         )
 
-        if state["state"] == "start_pause":
+        helper = ScrollHelper(
+            available_width,
+            clip_height,
+            self.logger,
+        )
 
-            state["offset"] = 0.0
+        # Stock plugin converts its default 1px / 0.02 sec settings to
+        # pixels per second for ScrollHelper.
+        pixels_per_second = (
+            self.scroll_speed / self.scroll_delay
+            if self.scroll_delay > 0
+            else self.scroll_speed * 100
+        )
 
-            if (
-                now - state["state_started"]
-                >= self.scroll_start_pause
-            ):
-                state["state"] = "scrolling"
-                state["state_started"] = now
+        helper.set_scroll_speed(pixels_per_second)
+        helper.set_scroll_delay(self.scroll_delay)
 
-        elif state["state"] == "scrolling":
+        if hasattr(helper, "set_target_fps"):
+            helper.set_target_fps(self.target_fps)
+        else:
+            helper.target_fps = max(30.0, min(200.0, self.target_fps))
+            helper.frame_time_target = 1.0 / helper.target_fps
 
-            state["offset"] += (
-                self.scroll_speed * elapsed
+        # We manage looping ourselves for each train row.
+        if hasattr(helper, "set_dynamic_duration_settings"):
+            helper.set_dynamic_duration_settings(
+                enabled=False,
+                min_duration=1,
+                max_duration=300,
+                buffer=0.0,
             )
 
-            if state["offset"] >= max_offset:
-                state["offset"] = float(max_offset)
-                state["state"] = "end_pause"
-                state["state_started"] = now
+        helper.set_scrolling_image(scrolling_image)
+        helper.reset_scroll()
 
-        elif state["state"] == "end_pause":
+        self.row_scroll_states[row_index] = {
+            "helper": helper,
+            "destination": destination,
+            "available_width": available_width,
+            "clip_height": clip_height,
+        }
 
-            state["offset"] = float(max_offset)
+        return helper
 
-            if (
-                now - state["state_started"]
-                >= self.scroll_end_pause
-            ):
-                state["offset"] = 0.0
-                state["state"] = "start_pause"
-                state["state_started"] = now
+    def _get_row_scroll_helper(
+        self,
+        row_index: int,
+        destination: str,
+        destination_width: int,
+        available_width: int,
+        clip_height: int,
+    ) -> ScrollHelper:
+        """
+        Return the existing row helper or rebuild it if the text/layout changed.
+        """
 
-        return int(state["offset"])
+        state = self.row_scroll_states.get(row_index)
 
-    # ---------------------------------------------------------------
+        needs_rebuild = (
+            state is None
+            or state["destination"] != destination
+            or state["available_width"] != available_width
+            or state["clip_height"] != clip_height
+        )
+
+        if needs_rebuild:
+            return self._create_row_scroll_helper(
+                row_index=row_index,
+                destination=destination,
+                destination_width=destination_width,
+                available_width=available_width,
+                clip_height=clip_height,
+            )
+
+        return state["helper"]
+
+    # ------------------------------------------------------------------
     # DATA
-    # ---------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def update(self) -> None:
+        """Fetch current NYC subway realtime arrival data."""
 
         now = time.time()
 
@@ -177,7 +233,6 @@ class SubwayPlugin(BasePlugin):
         self.last_fetch = now
 
         try:
-
             if self.feed is None:
                 self.feed = NYCTFeed(self.feed_line)
             else:
@@ -189,11 +244,7 @@ class SubwayPlugin(BasePlugin):
             current_time = datetime.now()
 
             for train in self.feed.trips:
-
-                route_id = (
-                    train.route_id
-                    or self.feed_line
-                )
+                route_id = train.route_id or self.feed_line
 
                 destination = (
                     train.headsign_text
@@ -202,7 +253,6 @@ class SubwayPlugin(BasePlugin):
                 )
 
                 for stop in train.stop_time_updates:
-
                     stop_id = stop.stop_id
 
                     if stop_id not in (
@@ -216,16 +266,8 @@ class SubwayPlugin(BasePlugin):
                     if arrival is None:
                         continue
 
-                    if getattr(
-                        arrival,
-                        "tzinfo",
-                        None,
-                    ) is not None:
-
-                        current = datetime.now(
-                            arrival.tzinfo
-                        )
-
+                    if getattr(arrival, "tzinfo", None) is not None:
+                        current = datetime.now(arrival.tzinfo)
                     else:
                         current = current_time
 
@@ -233,14 +275,9 @@ class SubwayPlugin(BasePlugin):
                         arrival - current
                     ).total_seconds()
 
-                    minutes = int(
-                        delta_seconds / 60
-                    )
+                    minutes = int(delta_seconds / 60)
 
-                    if (
-                        minutes < 0
-                        or minutes > 30
-                    ):
+                    if minutes < 0 or minutes > 30:
                         continue
 
                     train_data = (
@@ -250,35 +287,59 @@ class SubwayPlugin(BasePlugin):
                     )
 
                     if stop_id == self.uptown_id:
-                        uptown.append(
-                            train_data
-                        )
-
+                        uptown.append(train_data)
                     elif stop_id == self.downtown_id:
-                        downtown.append(
-                            train_data
-                        )
+                        downtown.append(train_data)
 
-            self.data["uptown"] = (
-                self._clean_arrivals(
-                    uptown
-                )
+            new_uptown = self._clean_arrivals(uptown)
+            new_downtown = self._clean_arrivals(downtown)
+
+            # Rebuild a row's scrolling image only if its actual destination
+            # changed. Minute changes alone do not require a full reset.
+            old_destinations = {
+                "uptown": [
+                    train[1]
+                    for train in self.data.get("uptown", [])
+                ],
+                "downtown": [
+                    train[1]
+                    for train in self.data.get("downtown", [])
+                ],
+            }
+
+            self.data["uptown"] = new_uptown
+            self.data["downtown"] = new_downtown
+
+            current_list = (
+                new_uptown
+                if self.view == "uptown"
+                else new_downtown
             )
 
-            self.data["downtown"] = (
-                self._clean_arrivals(
-                    downtown
-                )
+            old_list = old_destinations.get(self.view, [])
+
+            new_destinations = [
+                train[1]
+                for train in current_list
+            ]
+
+            if old_list != new_destinations:
+                self._reset_scroll_helpers()
+
+            self.logger.debug(
+                "Subway update complete: %d uptown trains, %d downtown trains",
+                len(self.data["uptown"]),
+                len(self.data["downtown"]),
             )
 
         except Exception as exc:
-
             self.logger.exception(
                 "Error updating NYC Subway data: %s",
                 exc,
             )
 
     def _clean_arrivals(self, arrivals):
+        """Sort arrivals, remove duplicates, and keep the next two."""
 
         arrivals = sorted(
             arrivals,
@@ -289,7 +350,6 @@ class SubwayPlugin(BasePlugin):
         seen = set()
 
         for train in arrivals:
-
             minutes, destination, route_id = train
 
             key = (
@@ -309,9 +369,9 @@ class SubwayPlugin(BasePlugin):
 
         return cleaned
 
-    # ---------------------------------------------------------------
-    # ROUTE BULLET
-    # ---------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # SUBWAY BULLET
+    # ------------------------------------------------------------------
 
     def _draw_logo(
         self,
@@ -333,40 +393,21 @@ class SubwayPlugin(BasePlugin):
         white = (255, 255, 255)
         black = (0, 0, 0)
 
-        line = str(
-            line
-        ).strip().upper()
+        line = str(line).strip().upper()
 
-        if line in (
-            "B",
-            "D",
-            "F",
-            "M",
-        ):
+        if line in ("B", "D", "F", "M"):
             fill = orange
             text_color = white
 
-        elif line in (
-            "A",
-            "C",
-            "E",
-        ):
+        elif line in ("A", "C", "E"):
             fill = blue
             text_color = white
 
-        elif line in (
-            "4",
-            "5",
-            "6",
-        ):
+        elif line in ("4", "5", "6"):
             fill = green
             text_color = white
 
-        elif line in (
-            "1",
-            "2",
-            "3",
-        ):
+        elif line in ("1", "2", "3"):
             fill = red
             text_color = white
 
@@ -374,26 +415,15 @@ class SubwayPlugin(BasePlugin):
             fill = purple
             text_color = white
 
-        elif line in (
-            "L",
-            "S",
-        ):
+        elif line in ("L", "S"):
             fill = gray
             text_color = white
 
-        elif line in (
-            "J",
-            "Z",
-        ):
+        elif line in ("J", "Z"):
             fill = brown
             text_color = white
 
-        elif line in (
-            "N",
-            "Q",
-            "R",
-            "W",
-        ):
+        elif line in ("N", "Q", "R", "W"):
             fill = yellow
             text_color = black
 
@@ -423,9 +453,9 @@ class SubwayPlugin(BasePlugin):
             small_font=True,
         )
 
-    # ---------------------------------------------------------------
+    # ------------------------------------------------------------------
     # DISPLAY
-    # ---------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def display(
         self,
@@ -434,12 +464,11 @@ class SubwayPlugin(BasePlugin):
 
         now = time.time()
 
-        # Switch Uptown / Downtown
-        if (
-            now - self.last_view_switch
-            >= self.view_duration
-        ):
+        # --------------------------------------------------------------
+        # SWITCH DIRECTION
+        # --------------------------------------------------------------
 
+        if now - self.last_view_switch >= self.view_duration:
             self.view = (
                 "downtown"
                 if self.view == "uptown"
@@ -447,9 +476,7 @@ class SubwayPlugin(BasePlugin):
             )
 
             self.last_view_switch = now
-
-            self._reset_scroll_states()
-
+            self._reset_scroll_helpers()
             force_clear = True
 
         if force_clear:
@@ -459,16 +486,16 @@ class SubwayPlugin(BasePlugin):
         width = matrix.width
 
         if self.view == "uptown":
-
             header = "↑ Uptown"
             trains = self.data["uptown"]
-
         else:
-
             header = "↓ Downtown"
             trains = self.data["downtown"]
 
-        # Header
+        # --------------------------------------------------------------
+        # HEADER
+        # --------------------------------------------------------------
+
         header_color = (
             230,
             225,
@@ -483,13 +510,10 @@ class SubwayPlugin(BasePlugin):
             small_font=True,
         )
 
-        # Station name
         station_width = (
             self.display_manager
             .small_font
-            .getlength(
-                self.subway_station
-            )
+            .getlength(self.subway_station)
         )
 
         station_x = int(
@@ -504,14 +528,19 @@ class SubwayPlugin(BasePlugin):
             small_font=True,
         )
 
-        # Train rows
+        # --------------------------------------------------------------
+        # TRAIN ROWS
+        # --------------------------------------------------------------
+
         logo_x = 0
         destination_x = 13
         y = 11
         row_spacing = 12
+        clip_height = 8
+
+        any_scrolling = False
 
         if not trains:
-
             self.display_manager.draw_text(
                 "No trains",
                 x=2,
@@ -527,25 +556,11 @@ class SubwayPlugin(BasePlugin):
         ) in enumerate(trains):
 
             if minutes <= 2:
-                time_color = (
-                    255,
-                    0,
-                    0,
-                )
-
+                time_color = (255, 0, 0)
             elif minutes <= 5:
-                time_color = (
-                    255,
-                    200,
-                    0,
-                )
-
+                time_color = (255, 200, 0)
             else:
-                time_color = (
-                    0,
-                    255,
-                    0,
-                )
+                time_color = (0, 255, 0)
 
             # Route bullet
             self._draw_logo(
@@ -556,21 +571,16 @@ class SubwayPlugin(BasePlugin):
             )
 
             # Arrival time
-            time_text = (
-                f"{minutes} min"
-            )
+            time_text = f"{minutes} min"
 
             time_text_width = int(
                 self.display_manager
                 .small_font
-                .getlength(
-                    time_text
-                )
+                .getlength(time_text)
             )
 
             time_x = int(
-                width
-                - time_text_width
+                width - time_text_width
             )
 
             # Destination
@@ -581,7 +591,6 @@ class SubwayPlugin(BasePlugin):
             )
 
             if available_width > 0:
-
                 destination = (
                     destination
                     or self.default_name
@@ -591,84 +600,54 @@ class SubwayPlugin(BasePlugin):
                 destination_width = int(
                     self.display_manager
                     .small_font
-                    .getlength(
-                        destination
-                    )
+                    .getlength(destination)
                 )
 
-                if (
-                    destination_width
-                    <= available_width
-                ):
+                if destination_width <= available_width:
+                    # Short destinations remain stationary.
+                    self.row_scroll_states[row_index] = None
 
                     self.display_manager.draw_text(
                         destination,
                         x=destination_x,
                         y=y,
-                        color=(
-                            255,
-                            255,
-                            255,
-                        ),
+                        color=(255, 255, 255),
                         small_font=True,
                     )
 
                 else:
+                    any_scrolling = True
 
-                    scroll_offset = (
-                        self._update_scroll(
-                            row_index=row_index,
-                            text=destination,
-                            text_width=destination_width,
-                            available_width=available_width,
+                    helper = self._get_row_scroll_helper(
+                        row_index=row_index,
+                        destination=destination,
+                        destination_width=destination_width,
+                        available_width=available_width,
+                        clip_height=clip_height,
+                    )
+
+                    # Same core scrolling calls used by the Stocks plugin.
+                    helper.update_scroll_position()
+
+                    visible_portion = (
+                        helper.get_visible_portion()
+                    )
+
+                    if visible_portion is not None:
+                        self.display_manager.image.paste(
+                            visible_portion,
+                            (
+                                destination_x,
+                                y,
+                            ),
                         )
-                    )
 
-                    clip_height = 8
-
-                    clip = Image.new(
-                        "RGB",
-                        (
-                            available_width,
-                            clip_height,
-                        ),
-                        (
-                            0,
-                            0,
-                            0,
-                        ),
-                    )
-
-                    clip_draw = (
-                        ImageDraw.Draw(
-                            clip
-                        )
-                    )
-
-                    clip_draw.text(
-                        (
-                            -scroll_offset,
-                            0,
-                        ),
-                        destination,
-                        font=(
-                            self.display_manager
-                            .small_font
-                        ),
-                        fill=(
-                            255,
-                            255,
-                            255,
-                        ),
-                    )
-
-                    self.display_manager.image.paste(
-                        clip,
-                        (
-                            destination_x,
-                            y,
-                        ),
-                    )
+                    # Loop the marquee after a complete pass.
+                    if (
+                        hasattr(helper, "is_scroll_complete")
+                        and helper.is_scroll_complete()
+                    ):
+                        helper.reset_scroll()
 
             # Minutes
             self.display_manager.draw_text(
@@ -680,5 +659,14 @@ class SubwayPlugin(BasePlugin):
             )
 
             y += row_spacing
+
+        # Tell LEDMatrix that this display needs the high-FPS scrolling loop.
+        self.display_manager.set_scrolling_state(any_scrolling)
+
+        if hasattr(
+            self.display_manager,
+            "process_deferred_updates",
+        ):
+            self.display_manager.process_deferred_updates()
 
         self.display_manager.update_display()
